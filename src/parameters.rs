@@ -24,6 +24,8 @@ pub enum ParameterError {
         min: f64,
         max: f64,
     },
+    /// The design's net tire normal load is below zero.
+    NegativeNormalLoad { newtons: f64 },
 }
 
 impl std::fmt::Display for ParameterError {
@@ -54,6 +56,9 @@ impl std::fmt::Display for ParameterError {
                 "parameter {} must be in [{}, {}], got {}",
                 index, min, max, value
             ),
+            Self::NegativeNormalLoad { newtons } => {
+                write!(f, "tire normal load must be nonnegative, got {} N", newtons)
+            }
         }
     }
 }
