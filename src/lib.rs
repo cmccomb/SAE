@@ -1,5 +1,14 @@
+#![doc = include_str!("../README.md")]
+
 mod constants;
-mod utils;
+mod parameters;
+
+pub use parameters::{ParameterError, PARAMETER_COUNT};
+
+use crate::constants::{Catalogs, CONST_BOUNDS};
+use crate::parameters::{check_intervals, interval_residuals, CATALOG_START, COUPLED_START};
+use rand::Rng;
+use std::convert::TryInto;
 
 use uom::si::{
     angle::radian,
@@ -23,13 +32,25 @@ const GRAVITY: f64 = 9.81;
 const Y_SUSPENSION: f64 = 0.05;
 const DYDT_SUSPENSION: f64 = 0.025;
 
-// Weights
-const EVEN_WEIGHTS: [f64; 11] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-const WEIGHTS1: [i32; 11] = [14, 1, 20, 30, 10, 1, 1, 10, 10, 2, 1]; // TODO: Make f64
-const WEIGHTS2: [i32; 11] = [25, 1, 15, 20, 15, 1, 1, 15, 5, 1, 1]; // TODO: Make f64
-const WEIGHTS3: [i32; 11] = [14, 1, 20, 15, 25, 1, 1, 10, 10, 2, 1]; // TODO: Make f64
+const EVEN_WEIGHTS: [f64; 11] = [1.0; 11];
 
-#[derive(Default)]
+// Characteristic magnitudes rounded from a sample of feasible designs.
+// Negative divisors turn maximization metrics into contributions to a minimized cost.
+const OBJECTIVE_DIVISORS: [f64; 11] = [
+    1000.0,
+    0.6,
+    100.0,
+    -500.0,
+    -0.1,
+    15_000_000.0,
+    0.03,
+    -10.0,
+    100.0,
+    10.0,
+    3000.0,
+];
+
+/// A design in the 39-parameter Formula SAE optimization benchmark.
 pub struct Car {
     rear_wing_material_index: usize,
     front_wing_material_index: usize,
@@ -71,8 +92,6 @@ pub struct Car {
     front_tire_radius: Length,
     front_tire_mass: Mass,
     engine_power: Power,
-    engine_length: Length,
-    engine_height: Length,
     engine_torque: Torque,
     engine_mass: Mass,
     brake_radius: Length,
@@ -80,7 +99,6 @@ pub struct Car {
     brake_length: Length,
     brake_height: Length,
     brake_width: Length,
-    brake_thickness: Length,
     rear_suspension_spring_constant: f64,
     rear_suspension_damping_coefficient: f64,
     rear_suspension_mass: Mass,
@@ -109,203 +127,51 @@ impl Car {
         (0.03 + half_height_m, 0.25 - half_height_m)
     }
 
+    /// Samples a feasible design using uniform choices within each interval and catalog.
     pub fn new() -> Self {
-        // Get libraries
-        let tires = constants::get_tires();
-        let brakes = constants::get_brakes();
-        let motors = constants::get_motors();
-        let materials = constants::get_materials();
-        let suspensions = constants::get_suspensions();
+        let mut rng = rand::thread_rng();
+        let indices = Catalogs::shared()
+            .index_counts()
+            .map(|len| rng.gen_range(0..len));
+        Self::select_design(indices, |[min, max]| rng.gen_range(min..=max.max(min)))
+    }
 
-        // Define indicates
-        let rear_tire_index = utils::multinomial_draw(vec![1.0; tires.len()]);
-        let front_tire_index = utils::multinomial_draw(vec![1.0; tires.len()]);
-        let brake_index = utils::multinomial_draw(vec![1.0; brakes.len()]);
-        let motor_index = utils::multinomial_draw(vec![1.0; motors.len()]);
-        let suspension_index = utils::multinomial_draw(vec![1.0; suspensions.len()]);
-        let rear_wing_material_index = utils::multinomial_draw(vec![1.0; materials.len()]);
-        let front_wing_material_index = utils::multinomial_draw(vec![1.0; materials.len()]);
-        let side_wing_material_index = utils::multinomial_draw(vec![1.0; materials.len()]);
-        let cabin_material_index = utils::multinomial_draw(vec![1.0; materials.len()]);
-        let impact_attenuator_material_index = utils::multinomial_draw(vec![1.0; materials.len()]);
-
-        // Variables used in multiple places
-        let impact_attenuator_height = Length::new::<meter>(utils::random_uniform(
-            constants::CONST_BOUNDS[17][0],
-            constants::CONST_BOUNDS[17][1],
-        ));
-        let front_wing_length = Length::new::<meter>(utils::random_uniform(
-            constants::CONST_BOUNDS[4][0],
-            constants::CONST_BOUNDS[4][1],
-        ));
-        let cabin_height = Length::new::<meter>(utils::random_uniform(
-            constants::CONST_BOUNDS[13][0],
-            constants::CONST_BOUNDS[13][1],
-        ));
-        let rear_wing_height = Length::new::<meter>(utils::random_uniform(
-            constants::CONST_BOUNDS[0][0],
-            constants::CONST_BOUNDS[0][1],
-        ));
-        let front_wing_height = Length::new::<meter>(utils::random_uniform(
-            constants::CONST_BOUNDS[3][0],
-            constants::CONST_BOUNDS[3][1],
-        ));
-        let side_wings_height = Length::new::<meter>(utils::random_uniform(
-            constants::CONST_BOUNDS[7][0],
-            constants::CONST_BOUNDS[7][1],
-        ));
-        let (front_wing_y_min, front_wing_y_max) =
-            Self::front_wing_center_y_bounds(front_wing_height);
-
-        Car {
-            // Index variables
-            rear_wing_material_index,
-            front_wing_material_index,
-            side_wing_material_index,
-            cabin_material_index,
-            impact_attenuator_material_index,
-            rear_tire_index,
-            front_tire_index,
-            brake_index,
-            motor_index,
-            suspension_index,
-            // Parameters with uniform bounds
-            rear_wing_height,
-            rear_wing_length: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[1][0],
-                constants::CONST_BOUNDS[1][1],
-            )),
-            rear_wing_angle_of_attack: Angle::new::<radian>(utils::random_uniform(
-                constants::CONST_BOUNDS[2][0],
-                constants::CONST_BOUNDS[2][1],
-            )),
-            front_wing_height,
-            front_wing_length,
-            front_wing_width: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[5][0],
-                constants::CONST_BOUNDS[5][1],
-            )),
-            front_wing_angle_of_attack: Angle::new::<radian>(utils::random_uniform(
-                constants::CONST_BOUNDS[6][0],
-                constants::CONST_BOUNDS[6][1],
-            )),
-            side_wings_height,
-            side_wings_length: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[8][0],
-                constants::CONST_BOUNDS[8][1],
-            )),
-            side_wings_width: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[9][0],
-                constants::CONST_BOUNDS[9][1],
-            )),
-            side_wings_angle_of_attack: Angle::new::<radian>(utils::random_uniform(
-                constants::CONST_BOUNDS[10][0],
-                constants::CONST_BOUNDS[10][1],
-            )),
-            rear_tire_pressure: Pressure::new::<bar>(utils::random_uniform(
-                constants::CONST_BOUNDS[11][0],
-                constants::CONST_BOUNDS[11][1],
-            )),
-            front_tire_pressure: Pressure::new::<bar>(utils::random_uniform(
-                constants::CONST_BOUNDS[12][0],
-                constants::CONST_BOUNDS[12][1],
-            )),
-            cabin_height,
-            cabin_length: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[14][0],
-                constants::CONST_BOUNDS[14][1],
-            )),
-            cabin_width: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[15][0],
-                constants::CONST_BOUNDS[15][1],
-            )),
-            cabin_thickness: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[16][0],
-                constants::CONST_BOUNDS[16][1],
-            )),
-            impact_attenuator_height,
-            impact_attenuator_width: Length::new::<meter>(utils::random_uniform(
-                constants::CONST_BOUNDS[18][0],
-                constants::CONST_BOUNDS[18][1],
-            )),
-
-            // Parameters based on lookup from indices
-            rear_wing_density: materials[rear_wing_material_index].density,
-            front_wing_density: materials[front_wing_material_index].density,
-            side_wing_density: materials[side_wing_material_index].density,
-            cabin_density: materials[cabin_material_index].density,
-            impact_attenuator_density: materials[impact_attenuator_material_index].density,
-            impact_attenuator_modulus: materials[impact_attenuator_material_index].modulus,
-            rear_tire_radius: Length::new::<meter>(tires[&rear_tire_index]["radius"]),
-            rear_tire_mass: Mass::new::<kilogram>(tires[&rear_tire_index]["mass"]),
-            front_tire_radius: Length::new::<meter>(tires[&front_tire_index]["radius"]),
-            front_tire_mass: Mass::new::<kilogram>(tires[&front_tire_index]["mass"]),
-            engine_power: motors[motor_index].power,
-            engine_length: motors[motor_index].length,
-            engine_height: motors[motor_index].height,
-            engine_torque: motors[motor_index].torque,
-            engine_mass: motors[motor_index].mass,
-            brake_radius: Length::new::<meter>(brakes[&brake_index]["radius"]),
-            brake_density: MassDensity::new::<kilogram_per_cubic_meter>(
-                brakes[&brake_index]["density"],
-            ),
-            brake_length: Length::new::<meter>(brakes[&brake_index]["length"]),
-            brake_height: Length::new::<meter>(brakes[&brake_index]["height"]),
-            brake_width: Length::new::<meter>(brakes[&brake_index]["width"]),
-            brake_thickness: Length::new::<meter>(brakes[&brake_index]["thickness"]),
-            rear_suspension_spring_constant: suspensions[suspension_index]
-                .rear_spring_constant_newtons_per_meter,
-            rear_suspension_damping_coefficient: suspensions[suspension_index]
-                .rear_damping_coefficient_newton_seconds_per_meter,
-            rear_suspension_mass: suspensions[suspension_index].rear_mass,
-            front_suspension_spring_constant: suspensions[suspension_index]
-                .front_spring_constant_newtons_per_meter,
-            front_suspension_damping_coefficient: suspensions[suspension_index]
-                .front_damping_coefficient_newton_seconds_per_meter,
-            front_suspension_mass: suspensions[suspension_index].front_mass,
-
-            // Parameters with variables bounds
-            rear_wing_width: Length::new::<meter>(utils::random_uniform(
-                0.3,
-                9.0 - 2.0 * tires[&rear_tire_index]["radius"],
-            )),
-            rear_wing_y_position: Length::new::<meter>(utils::random_uniform(
-                0.5 + rear_wing_height.value / 2.0,
-                1.2 - rear_wing_height.value / 2.0,
-            )),
-            front_wing_y_position: Length::new::<meter>(utils::random_uniform(
-                front_wing_y_min,
-                front_wing_y_max,
-            )),
-            side_wing_y_position: Length::new::<meter>(utils::random_uniform(
-                0.03 + side_wings_height.value / 2.0,
-                0.25 - side_wings_height.value / 2.0,
-            )),
-            engine_y_position: Length::new::<meter>(utils::random_uniform(
-                0.03 + motors[motor_index].height.value / 2.0,
-                0.5 - motors[motor_index].height.value / 2.0,
-            )),
-            cabin_y_position: Length::new::<meter>(utils::random_uniform(
-                0.03 + cabin_height.value / 2.0,
-                1.2 - cabin_height.value / 2.0,
-            )),
-            impact_attenuator_length: Length::new::<meter>(utils::random_uniform(
-                0.2,
-                0.7 - front_wing_length.value,
-            )),
-            impact_attenuator_y_position: Length::new::<meter>(utils::random_uniform(
-                0.03 + impact_attenuator_height.value / 2.0,
-                1.2 - impact_attenuator_height.value / 2.0,
-            )),
-            rear_suspension_y_position: Length::new::<meter>(utils::random_uniform(
-                tires[&rear_tire_index]["radius"],
-                2.0 * tires[&rear_tire_index]["radius"],
-            )),
-            front_suspension_y_position: Length::new::<meter>(utils::random_uniform(
-                tires[&front_tire_index]["radius"],
-                2.0 * tires[&front_tire_index]["radius"],
-            )),
+    fn select_design(indices: [usize; 10], mut select: impl FnMut([f64; 2]) -> f64) -> Self {
+        let mut p = [0.0; PARAMETER_COUNT];
+        for (value, bounds) in p[..CATALOG_START].iter_mut().zip(CONST_BOUNDS) {
+            *value = select(bounds);
         }
+        for (value, index) in p[CATALOG_START..COUPLED_START].iter_mut().zip(indices) {
+            *value = index as f64;
+        }
+        let coupled_bounds = Self::coupled_bounds(&p);
+        for (value, bounds) in p[COUPLED_START..].iter_mut().zip(coupled_bounds) {
+            *value = select(bounds);
+        }
+        Self::from_parameter_array(&p)
+    }
+
+    // Bounds from the bundled parameter workbook, with the corrected
+    // front-wing center-height interval.
+    fn coupled_bounds(p: &[f64; PARAMETER_COUNT]) -> [[f64; 2]; 10] {
+        let catalogs = Catalogs::shared();
+        let rear_radius = catalogs.tires[&(p[24] as usize)]["radius"];
+        let front_radius = catalogs.tires[&(p[25] as usize)]["radius"];
+        let engine_height = catalogs.motors[p[27] as usize].height.value;
+        let (front_y_min, front_y_max) =
+            Self::front_wing_center_y_bounds(Length::new::<meter>(p[3]));
+        [
+            [0.3, 9.0 - 2.0 * rear_radius],
+            [0.5 + p[0] / 2.0, 1.2 - p[0] / 2.0],
+            [front_y_min, front_y_max],
+            [0.03 + p[7] / 2.0, 0.25 - p[7] / 2.0],
+            [0.03 + engine_height / 2.0, 0.5 - engine_height / 2.0],
+            [0.03 + p[13] / 2.0, 1.2 - p[13] / 2.0],
+            [0.2, 0.7 - p[4]],
+            [0.03 + p[17] / 2.0, 1.2 - p[17] / 2.0],
+            [rear_radius, 2.0 * rear_radius],
+            [front_radius, 2.0 * front_radius],
+        ]
     }
 
     /// Returns 39 optimizer parameters in this fixed order:
@@ -323,7 +189,11 @@ impl Car {
     /// - 35–38: impact-attenuator length and center Y, rear and front
     ///   suspension center Y positions (m)
     pub fn get_parameter_vector(&self) -> Vec<f64> {
-        vec![
+        self.parameters().to_vec()
+    }
+
+    fn parameters(&self) -> [f64; PARAMETER_COUNT] {
+        [
             self.rear_wing_height.value,
             self.rear_wing_length.value,
             self.rear_wing_angle_of_attack.value,
@@ -366,15 +236,72 @@ impl Car {
         ]
     }
 
-    /// Reconstructs a car from the same parameter order and units returned by
-    /// `get_parameter_vector`.
-    pub fn new_from_parameters(p: &Vec<f64>) -> Self {
-        // Get libraries
-        let tires = constants::get_tires();
-        let brakes = constants::get_brakes();
-        let motors = constants::get_motors();
-        let materials = constants::get_materials();
-        let suspensions = constants::get_suspensions();
+    /// Reconstructs a design for inspection, including designs outside the geometric bounds.
+    ///
+    /// Use [`Self::try_from_parameters`] for checked optimizer inputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the length differs from [`PARAMETER_COUNT`], any entry is nonfinite,
+    /// or any catalog index is fractional or unavailable.
+    pub fn new_from_parameters(p: &[f64]) -> Self {
+        let p = Self::decode_parameters(p).unwrap_or_else(|error| panic!("{}", error));
+        Self::from_parameter_array(p)
+    }
+
+    /// Reconstructs a feasible design from [`Self::get_parameter_vector`]'s order and units.
+    ///
+    /// Requires exactly [`PARAMETER_COUNT`] finite values and whole, zero-based catalog
+    /// indices. Continuous values must lie within the fixed and coupled intervals,
+    /// with a rounding tolerance of 1e-12 in the parameter's units.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ParameterError`] identifying the first failed validation check.
+    pub fn try_from_parameters(p: &[f64]) -> Result<Self, ParameterError> {
+        let p = Self::decode_parameters(p)?;
+        check_intervals(p, &CONST_BOUNDS, 0)?;
+        check_intervals(p, &Self::coupled_bounds(p), COUPLED_START)?;
+        Ok(Self::from_parameter_array(p))
+    }
+
+    fn decode_parameters(p: &[f64]) -> Result<&[f64; PARAMETER_COUNT], ParameterError> {
+        let p: &[f64; PARAMETER_COUNT] = p
+            .try_into()
+            .map_err(|_| ParameterError::Length { actual: p.len() })?;
+        for (index, &value) in p.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(ParameterError::NonFinite { index, value });
+            }
+        }
+
+        for (offset, count) in Catalogs::shared()
+            .index_counts()
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            let index = CATALOG_START + offset;
+            let value = p[index];
+            if value < 0.0 || value >= count as f64 || value.fract() != 0.0 {
+                return Err(ParameterError::CatalogIndex {
+                    index,
+                    value,
+                    count,
+                });
+            }
+        }
+        Ok(p)
+    }
+
+    fn from_parameter_array(p: &[f64; PARAMETER_COUNT]) -> Self {
+        let Catalogs {
+            tires,
+            brakes,
+            motors,
+            materials,
+            suspensions,
+        } = Catalogs::shared();
 
         // Pull out indices
         let rear_wing_material_index = p[19] as usize;
@@ -429,8 +356,6 @@ impl Car {
             front_tire_radius: Length::new::<meter>(tires[&front_tire_index]["radius"]),
             front_tire_mass: Mass::new::<kilogram>(tires[&front_tire_index]["mass"]),
             engine_power: motors[motor_index].power,
-            engine_length: motors[motor_index].length,
-            engine_height: motors[motor_index].height,
             engine_torque: motors[motor_index].torque,
             engine_mass: motors[motor_index].mass,
             brake_radius: Length::new::<meter>(brakes[&brake_index]["radius"]),
@@ -440,7 +365,6 @@ impl Car {
             brake_length: Length::new::<meter>(brakes[&brake_index]["length"]),
             brake_height: Length::new::<meter>(brakes[&brake_index]["height"]),
             brake_width: Length::new::<meter>(brakes[&brake_index]["width"]),
-            brake_thickness: Length::new::<meter>(brakes[&brake_index]["thickness"]),
             rear_suspension_spring_constant: suspensions[suspension_index]
                 .rear_spring_constant_newtons_per_meter,
             rear_suspension_damping_coefficient: suspensions[suspension_index]
@@ -464,20 +388,39 @@ impl Car {
         }
     }
 
+    /// Returns the dimensionless cost to minimize.
+    ///
+    /// Each raw metric is divided by the characteristic scale documented in
+    /// [`Self::objectives`] and given a negative sign when higher is better.
+    /// Use finite nonnegative weights for relative importance. Equal weights
+    /// give equal importance to a one-scale change, and a weight of zero
+    /// excludes that metric for feasible designs.
     pub fn objective(&self, weights: [f64; 11]) -> f64 {
-        weights[0] * self.mass()
-            + weights[1] * self.center_of_gravity()
-            + weights[2] * self.total_drag_force()
-            + weights[3] * self.total_downward_force()
-            + weights[4] * self.acceleration()
-            + weights[5] * self.crash_force()
-            + weights[6] * self.impact_attenuator_volume()
-            + weights[7] * self.corner_velocity()
-            + weights[8] * self.brakeing_distance()
-            + weights[9] * self.suspension_acceleration()
-            + weights[10] * self.pitch_moment()
+        self.objectives()
+            .iter()
+            .zip(OBJECTIVE_DIVISORS)
+            .zip(weights)
+            .map(|((&value, divisor), weight)| weight * (value / divisor))
+            .sum()
     }
 
+    /// Returns the eleven raw performance metrics in weight-vector order.
+    ///
+    /// | Index | Metric | Units | Desired direction | Characteristic scale |
+    /// |---:|---|---|---|---:|
+    /// | 0 | Mass | kg | Minimize | 1,000 |
+    /// | 1 | Center-of-gravity height | m | Minimize | 0.6 |
+    /// | 2 | Aerodynamic drag | N | Minimize | 100 |
+    /// | 3 | Aerodynamic downforce | N | Maximize | 500 |
+    /// | 4 | Longitudinal acceleration | m/s² | Maximize | 0.1 |
+    /// | 5 | Crash force | N | Minimize | 15,000,000 |
+    /// | 6 | Impact attenuator volume | m³ | Minimize | 0.03 |
+    /// | 7 | Corner speed | m/s | Maximize | 10 |
+    /// | 8 | Braking distance | m | Minimize | 100 |
+    /// | 9 | Suspension acceleration | m/s² | Minimize | 10 |
+    /// | 10 | Pitch moment magnitude | N·m | Minimize | 3,000 |
+    ///
+    /// Scales are fixed across designs so scores remain comparable.
     pub fn objectives(&self) -> [f64; 11] {
         [
             self.mass(),
@@ -488,22 +431,58 @@ impl Car {
             self.crash_force(),
             self.impact_attenuator_volume(),
             self.corner_velocity(),
-            self.brakeing_distance(),
+            self.braking_distance(),
             self.suspension_acceleration(),
             self.pitch_moment(),
         ]
     }
 
+    /// Signed interval residuals for parameters 0 through 28 in vector order.
+    ///
+    /// Each parameter contributes the pair `[lower - value, value - upper]`
+    /// in its native units. Positive means outside that limit. Residuals
+    /// within 1e-12 of zero are reported as zero. Construction checks catalog
+    /// integrality separately.
     pub fn check_bounds(&self) -> Vec<f64> {
-        todo!()
+        let p = self.parameters();
+        let catalog_bounds = Catalogs::shared()
+            .index_counts()
+            .map(|count| [0.0, (count - 1) as f64]);
+        CONST_BOUNDS
+            .iter()
+            .chain(&catalog_bounds)
+            .zip(p)
+            .flat_map(|(&bounds, value)| interval_residuals(value, bounds))
+            .collect()
     }
 
+    /// Catalog-dependent residuals for the rear-wing width and the engine,
+    /// rear-suspension and front-suspension heights (indices 29, 33, 37, 38).
+    ///
+    /// Each limit uses the selected engine height or tire radius. Residuals
+    /// are in meters and use [`Self::check_bounds`]'s sign convention.
     pub fn check_nonlinear_constraints(&self) -> Vec<f64> {
-        todo!()
+        self.coupled_residuals(&[29, 33, 37, 38])
     }
 
+    /// Affine geometric residuals for the rear-wing, front-wing, side-wing and
+    /// cabin heights and the impact attenuator's length and height
+    /// (indices 30, 31, 32, 34, 35, 36).
+    ///
+    /// These are placement limits for the center Y coordinates and the combined
+    /// front-wing and attenuator length. Residuals are in meters and use
+    /// [`Self::check_bounds`]'s sign convention.
     pub fn check_linear_constraints(&self) -> Vec<f64> {
-        todo!()
+        self.coupled_residuals(&[30, 31, 32, 34, 35, 36])
+    }
+
+    fn coupled_residuals(&self, indices: &[usize]) -> Vec<f64> {
+        let p = self.parameters();
+        let bounds = Self::coupled_bounds(&p);
+        indices
+            .iter()
+            .flat_map(|&i| interval_residuals(p[i], bounds[i - COUPLED_START]))
+            .collect()
     }
 
     pub fn center_of_gravity(&self) -> f64 {
@@ -565,12 +544,15 @@ impl Car {
             * self.impact_attenuator_height.value
             * self.impact_attenuator_density.value
     }
+    // Thin-walled closed rectangular shell with six uniform panels.
     fn mass_cabin(&self) -> f64 {
-        2.0 * (self.cabin_height.value * self.cabin_length.value * self.cabin_thickness.value
-            + self.cabin_height.value * self.cabin_width.value * self.cabin_thickness.value
-            + self.cabin_length.value * self.cabin_height.value * self.cabin_thickness.value)
-            * self.cabin_density.value
+        let height = self.cabin_height.value;
+        let length = self.cabin_length.value;
+        let width = self.cabin_width.value;
+        let area = 2.0 * (height * length + height * width + length * width);
+        area * self.cabin_thickness.value * self.cabin_density.value
     }
+
     fn mass_brake(&self) -> f64 {
         self.brake_length.value
             * self.brake_width.value
@@ -614,49 +596,49 @@ impl Car {
     }
     // # objective 3 - total drag (minimize)
     fn total_drag_force(&self) -> f64 {
-        let cabinDrag = Car::drag_force(self.cabin_width.value, self.cabin_height.value, C_DC);
-        let rearWingDrag = self.wing_drag_force(
+        let cabin_drag = Car::drag_force(self.cabin_width.value, self.cabin_height.value, C_DC);
+        let rear_wing_drag = self.wing_drag_force(
             self.rear_wing_width.value,
             self.rear_wing_height.value,
             self.rear_wing_length.value,
             self.rear_wing_angle_of_attack.value,
         );
-        let frontWingDrag = self.wing_drag_force(
+        let front_wing_drag = self.wing_drag_force(
             self.front_wing_width.value,
             self.front_wing_height.value,
             self.front_wing_length.value,
             self.front_wing_angle_of_attack.value,
         );
-        let sideWingDrag = self.wing_drag_force(
+        let side_wing_drag = self.wing_drag_force(
             self.side_wings_width.value,
             self.side_wings_height.value,
             self.side_wings_length.value,
             self.side_wings_angle_of_attack.value,
         );
-        rearWingDrag + frontWingDrag + 2.0 * sideWingDrag + cabinDrag
+        rear_wing_drag + front_wing_drag + 2.0 * side_wing_drag + cabin_drag
     }
 
     // # objective 4 - total downforce (maximize)
     fn total_downward_force(&self) -> f64 {
-        let downForceRearWing = self.wing_down_force(
+        let rear_wing_downforce = self.wing_down_force(
             self.rear_wing_width.value,
             self.rear_wing_height.value,
             self.rear_wing_length.value,
             self.rear_wing_angle_of_attack.value,
         );
-        let downForceFrontWing = self.wing_down_force(
+        let front_wing_downforce = self.wing_down_force(
             self.front_wing_width.value,
             self.front_wing_height.value,
             self.front_wing_length.value,
             self.front_wing_angle_of_attack.value,
         );
-        let downForceSideWing = self.wing_down_force(
+        let side_wing_downforce = self.wing_down_force(
             self.side_wings_width.value,
             self.side_wings_height.value,
             self.side_wings_length.value,
             self.side_wings_angle_of_attack.value,
         );
-        downForceRearWing + downForceFrontWing + 2.0 * downForceSideWing
+        rear_wing_downforce + front_wing_downforce + 2.0 * side_wing_downforce
     }
 
     // rolling resistance
@@ -701,91 +683,99 @@ impl Car {
     }
     // # objective 8 - corner velocity in skid pad (maximize)
     fn corner_velocity(&self) -> f64 {
-        let F_fsp = Car::suspension_force(
+        let front_suspension_force = Car::suspension_force(
             self.front_suspension_spring_constant,
             self.front_suspension_damping_coefficient,
         );
-        let F_rsp = Car::suspension_force(
+        let rear_suspension_force = Car::suspension_force(
             self.rear_suspension_spring_constant,
             self.rear_suspension_damping_coefficient,
         );
         let downforce = self.total_downward_force();
-        let mTotal = self.mass();
+        let mass = self.mass();
 
-        let Clat = 1.6;
-        let forces = downforce + mTotal * GRAVITY - 2.0 * F_fsp - 2.0 * F_rsp;
+        let lateral_grip = 1.6;
+        let forces =
+            downforce + mass * GRAVITY - 2.0 * front_suspension_force - 2.0 * rear_suspension_force;
 
         return if forces < 0.0 {
             0.0
         } else {
-            (forces * Clat * R_TRACK / mTotal).sqrt()
+            (forces * lateral_grip * R_TRACK / mass).sqrt()
         };
     }
     // # objective 9 - (minimize)
-    fn brakeing_distance(&self) -> f64 {
-        let mTotal = self.mass();
-        let C = 0.005
+    fn braking_distance(&self) -> f64 {
+        let mass = self.mass();
+        let rolling_coefficient = 0.005
             + 1.0 / self.rear_tire_pressure.get::<bar>()
                 * (0.01 + 0.0095 * ((V_CAR * 3.6 / 100.0).powi(2)));
 
-        let A_brk = self.brake_height.value * self.brake_width.value;
+        let pad_area = self.brake_height.value * self.brake_width.value;
         let c_brk = 0.37;
-        let Tbrk = 2.0 * c_brk * P_BRAKE * A_brk * self.brake_radius.value;
+        let brake_torque = 2.0 * c_brk * P_BRAKE * pad_area * self.brake_radius.value;
 
-        let Ffsp = Car::suspension_force(
+        let front_suspension_force = Car::suspension_force(
             self.front_suspension_spring_constant,
             self.front_suspension_damping_coefficient,
         );
-        let Frsp = Car::suspension_force(
+        let rear_suspension_force = Car::suspension_force(
             self.rear_suspension_spring_constant,
             self.rear_suspension_damping_coefficient,
         );
-        let mut Fy = mTotal * GRAVITY + self.total_downward_force() - 2.0 * Frsp - 2.0 * Ffsp;
-        if Fy <= 0.0 {
-            Fy = 1e-10;
+        let mut normal_force = mass * GRAVITY + self.total_downward_force()
+            - 2.0 * rear_suspension_force
+            - 2.0 * front_suspension_force;
+        if normal_force <= 0.0 {
+            normal_force = 1e-10;
         }
-        let a_brk = Fy * C / mTotal + 4.0 * Tbrk / (self.rear_tire_radius.value * mTotal);
+        let a_brk = normal_force * rolling_coefficient / mass
+            + 4.0 * brake_torque / (self.rear_tire_radius.value * mass);
         return V_CAR.powi(2) / (2.0 * a_brk);
     }
 
     // # objective 10 - (minimize)
     fn suspension_acceleration(&self) -> f64 {
-        let Ffsp = Car::suspension_force(
+        let front_suspension_force = Car::suspension_force(
             self.front_suspension_spring_constant,
             self.front_suspension_damping_coefficient,
         );
-        let Frsp = Car::suspension_force(
+        let rear_suspension_force = Car::suspension_force(
             self.rear_suspension_spring_constant,
             self.rear_suspension_damping_coefficient,
         );
-        let mTotal = self.mass();
-        let Fd = self.total_downward_force();
-        return -(2.0 * Ffsp - 2.0 * Frsp - mTotal * GRAVITY - Fd) / mTotal;
+        let mass = self.mass();
+        let downforce = self.total_downward_force();
+        return -(2.0 * front_suspension_force
+            - 2.0 * rear_suspension_force
+            - mass * GRAVITY
+            - downforce)
+            / mass;
     }
 
     // # objective 11 - (minimize)
     fn pitch_moment(&self) -> f64 {
-        let Ffsp = Car::suspension_force(
+        let front_suspension_force = Car::suspension_force(
             self.front_suspension_spring_constant,
             self.front_suspension_damping_coefficient,
         );
-        let Frsp = Car::suspension_force(
+        let rear_suspension_force = Car::suspension_force(
             self.rear_suspension_spring_constant,
             self.rear_suspension_damping_coefficient,
         );
-        let downForceRearWing = self.wing_down_force(
+        let rear_wing_downforce = self.wing_down_force(
             self.rear_wing_width.value,
             self.rear_wing_height.value,
             self.rear_wing_length.value,
             self.rear_wing_angle_of_attack.value,
         );
-        let downForceFrontWing = self.wing_down_force(
+        let front_wing_downforce = self.wing_down_force(
             self.front_wing_width.value,
             self.front_wing_height.value,
             self.front_wing_length.value,
             self.front_wing_angle_of_attack.value,
         );
-        let downForceSideWing = self.wing_down_force(
+        let side_wing_downforce = self.wing_down_force(
             self.side_wings_width.value,
             self.side_wings_height.value,
             self.side_wings_length.value,
@@ -793,12 +783,19 @@ impl Car {
         );
         let lcg = self.cabin_length.value;
         let lf = 0.5;
-        return (2.0 * Ffsp * lf
-            + 2.0 * Frsp * lf
-            + downForceRearWing * (lcg - self.rear_wing_length.value)
-            - downForceFrontWing * (lcg - self.front_wing_length.value)
-            - 2.0 * downForceSideWing * (lcg - self.side_wings_length.value))
+        return (2.0 * front_suspension_force * lf
+            + 2.0 * rear_suspension_force * lf
+            + rear_wing_downforce * (lcg - self.rear_wing_length.value)
+            - front_wing_downforce * (lcg - self.front_wing_length.value)
+            - 2.0 * side_wing_downforce * (lcg - self.side_wings_length.value))
             .abs();
+    }
+}
+
+impl Default for Car {
+    /// Uses the first entry of each catalog and the midpoint of each interval.
+    fn default() -> Self {
+        Self::select_design([0; 10], |[min, max]| (min + max) / 2.0)
     }
 }
 
@@ -810,13 +807,18 @@ impl argmin::prelude::ArgminOp for Car {
     type Float = f64;
 
     fn apply(&self, param: &Self::Param) -> Result<Self::Output, argmin::prelude::Error> {
-        Ok(Car::new_from_parameters(param).objective(EVEN_WEIGHTS))
+        Ok(Car::try_from_parameters(param)?.objective(EVEN_WEIGHTS))
     }
 }
 
 impl std::fmt::Display for Car {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        todo!()
+        write!(
+            f,
+            "SAE car ({:.1} kg, center-of-gravity height {:.3} m)",
+            self.mass(),
+            self.center_of_gravity(),
+        )
     }
 }
 
@@ -878,12 +880,10 @@ mod tests {
         assert_eq!(car.impact_attenuator_modulus, materials[4].modulus);
         assert_eq!(car.rear_tire_radius.get::<meter>(), tires[&6]["radius"]);
         assert_eq!(car.front_tire_mass.get::<kilogram>(), tires[&0]["mass"]);
-        assert_eq!(car.engine_length, motors[20].length);
-        assert_eq!(car.engine_height, motors[20].height);
         assert_eq!(car.engine_power, motors[20].power);
         assert_eq!(car.engine_torque, motors[20].torque);
         assert_eq!(car.engine_mass, motors[20].mass);
-        assert_eq!(car.brake_thickness.get::<meter>(), brakes[&33]["thickness"]);
+        assert_eq!(car.brake_radius.get::<meter>(), brakes[&33]["radius"]);
         assert_eq!(
             car.rear_suspension_spring_constant,
             suspensions[4].rear_spring_constant_newtons_per_meter
@@ -897,18 +897,11 @@ mod tests {
     }
 
     #[test]
-    fn internal() {
-        let cost = Car::new();
-        println!("{:?}", cost.objective(EVEN_WEIGHTS));
-        let init_param: Vec<f64> = vec![0.0; 39];
-        // let line_search = argmin::solver::linesearch::MoreThuenteLineSearch::new();
-        // let solver = argmin::solver::gradientdescent::SteepestDescent::new(line_search);
-        // let res = argmin::prelude::Executor::new(cost, solver, init_param)
-        //     .add_observer(
-        //         argmin::prelude::ArgminSlogLogger::term(),
-        //         argmin::prelude::ObserverMode::Always,
-        //     )
-        //     .max_iters(10)
-        //     .run()?;
+    fn cabin_mass_includes_three_distinct_panel_pairs() {
+        let mut p = Car::default().get_parameter_vector();
+        p[13..17].copy_from_slice(&[0.8, 2.0, 1.2, 0.003]);
+        let car = Car::try_from_parameters(&p).unwrap();
+        // Six panels totaling 9.92 m², 3 mm thick, made of 900 kg/m³ HDPE.
+        assert!((car.mass_cabin() - 26.784).abs() < 1e-10);
     }
 }

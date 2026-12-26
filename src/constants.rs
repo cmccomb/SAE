@@ -122,11 +122,10 @@ pub(crate) struct Material {
     pub(crate) modulus: Pressure,
 }
 
-/// Inferred model convention: Length and Height are meters, Mass is kilograms,
+/// Inferred model convention: Height is in meters, Mass is in kilograms,
 /// Power is watts, and Torque is newton-meters. The CSV omits unit labels.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Motor {
-    pub(crate) length: Length,
     pub(crate) height: Length,
     pub(crate) mass: Mass,
     pub(crate) power: Power,
@@ -144,6 +143,45 @@ pub(crate) struct Suspension {
     pub(crate) front_spring_constant_newtons_per_meter: f64,
     pub(crate) front_damping_coefficient_newton_seconds_per_meter: f64,
     pub(crate) front_mass: Mass,
+}
+
+pub(crate) struct Catalogs {
+    pub(crate) tires: std::collections::HashMap<usize, std::collections::HashMap<String, f64>>,
+    pub(crate) brakes: std::collections::HashMap<usize, std::collections::HashMap<String, f64>>,
+    pub(crate) motors: Vec<Motor>,
+    pub(crate) materials: Vec<Material>,
+    pub(crate) suspensions: Vec<Suspension>,
+}
+
+impl Catalogs {
+    pub(crate) fn shared() -> &'static Self {
+        static CATALOGS: std::sync::OnceLock<Catalogs> = std::sync::OnceLock::new();
+        CATALOGS.get_or_init(|| Self {
+            tires: get_tires(),
+            brakes: get_brakes(),
+            motors: get_motors(),
+            materials: get_materials(),
+            suspensions: get_suspensions(),
+        })
+    }
+
+    // Same order as the ten catalog entries in the public parameter vector.
+    pub(crate) fn index_counts(&self) -> [usize; 10] {
+        let materials = self.materials.len();
+        let tires = self.tires.len();
+        [
+            materials,
+            materials,
+            materials,
+            materials,
+            materials,
+            tires,
+            tires,
+            self.brakes.len(),
+            self.motors.len(),
+            self.suspensions.len(),
+        ]
+    }
 }
 
 // The first CSV column is the public zero-based component index. Store rows in
@@ -244,7 +282,6 @@ pub(crate) fn get_motors() -> Vec<Motor> {
         include_str!("data/motors.csv"),
         "motors",
         |headers, row, row_number, name| Motor {
-            length: Length::new::<meter>(parse_number(headers, row, row_number, name, "Length")),
             height: Length::new::<meter>(parse_number(headers, row, row_number, name, "Height")),
             mass: Mass::new::<kilogram>(parse_number(headers, row, row_number, name, "Mass")),
             power: Power::new::<watt>(parse_number(headers, row, row_number, name, "Power")),
