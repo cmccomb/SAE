@@ -26,6 +26,7 @@ const V_CAR: f64 = 26.8;
 const W_E: f64 = 3600.0 * 2.0 * std::f64::consts::PI / 60.0;
 const RHO_AIR: f64 = 1.225;
 const R_TRACK: f64 = 9.0;
+const REAR_SPAN_ENVELOPE: f64 = 3.0;
 const P_BRAKE: f64 = 10_000_000.0;
 const C_DC: f64 = 0.04;
 const GRAVITY: f64 = 9.81;
@@ -34,20 +35,19 @@ const DYDT_SUSPENSION: f64 = 0.025;
 
 const EVEN_WEIGHTS: [f64; 11] = [1.0; 11];
 
-// Characteristic magnitudes rounded from a sample of feasible designs.
-// Negative divisors turn maximization metrics into contributions to a minimized cost.
-const OBJECTIVE_DIVISORS: [f64; 11] = [
-    1000.0,
-    0.6,
-    100.0,
-    -500.0,
-    -0.1,
-    15_000_000.0,
-    0.03,
-    -10.0,
-    100.0,
-    10.0,
-    3000.0,
+// Best and worst anchors from the CMU Python benchmark's approximate ranges.
+const OBJECTIVE_CALIBRATION: [(f64, f64); 11] = [
+    (95.4413093, 5593.26140),
+    (0.115923589, 0.999551980),
+    (4.82833103, 633.946522),
+    (3211.15722, 0.00629879814),
+    (4.35020445, 0.0),
+    (1_636_425.06, 672_530_217.0),
+    (0.00404892567, 0.157972935),
+    (15.0651984, 0.0190828686),
+    (5.90877604, 553.922616),
+    (9.81000915, 18.7909887),
+    (0.0338533564, 9850.87184),
 ];
 
 /// A design in the 39-parameter Formula SAE optimization benchmark.
@@ -127,13 +127,18 @@ impl Car {
         (0.03 + half_height_m, 0.25 - half_height_m)
     }
 
-    /// Samples a feasible design using uniform choices within each interval and catalog.
+    /// Samples uniform interval and catalog choices, rejecting negative tire loads.
     pub fn new() -> Self {
         let mut rng = rand::thread_rng();
-        let indices = Catalogs::shared()
-            .index_counts()
-            .map(|len| rng.gen_range(0..len));
-        Self::select_design(indices, |[min, max]| rng.gen_range(min..=max.max(min)))
+        let counts = Catalogs::shared().index_counts();
+        loop {
+            let indices = counts.map(|len| rng.gen_range(0..len));
+            let design =
+                Self::select_design(indices, |[min, max]| rng.gen_range(min..=max.max(min)));
+            if design.normal_load(design.mass()) >= 0.0 {
+                return design;
+            }
+        }
     }
 
     fn select_design(indices: [usize; 10], mut select: impl FnMut([f64; 2]) -> f64) -> Self {
@@ -151,8 +156,8 @@ impl Car {
         Self::from_parameter_array(&p)
     }
 
-    // Bounds from the bundled parameter workbook, with the corrected
-    // front-wing center-height interval.
+    // Workbook limits with the front clearance and 3 m rear span
+    // used by the CMU Python benchmark.
     fn coupled_bounds(p: &[f64; PARAMETER_COUNT]) -> [[f64; 2]; 10] {
         let catalogs = Catalogs::shared();
         let rear_radius = catalogs.tires[&(p[24] as usize)]["radius"];
@@ -161,7 +166,7 @@ impl Car {
         let (front_y_min, front_y_max) =
             Self::front_wing_center_y_bounds(Length::new::<meter>(p[3]));
         [
-            [0.3, 9.0 - 2.0 * rear_radius],
+            [0.3, REAR_SPAN_ENVELOPE - 2.0 * rear_radius],
             [0.5 + p[0] / 2.0, 1.2 - p[0] / 2.0],
             [front_y_min, front_y_max],
             [0.03 + p[7] / 2.0, 0.25 - p[7] / 2.0],
@@ -236,7 +241,7 @@ impl Car {
         ]
     }
 
-    /// Reconstructs a design for inspection, including designs outside the geometric bounds.
+    /// Reconstructs a design for inspection, including infeasible designs.
     ///
     /// Use [`Self::try_from_parameters`] for checked optimizer inputs.
     ///
@@ -253,7 +258,8 @@ impl Car {
     ///
     /// Requires exactly [`PARAMETER_COUNT`] finite values and whole, zero-based catalog
     /// indices. Continuous values must lie within the fixed and coupled intervals,
-    /// with a rounding tolerance of 1e-12 in the parameter's units.
+    /// with a rounding tolerance of 1e-12 in the parameter's units. The benchmark's
+    /// total tire normal load must be nonnegative.
     ///
     /// # Errors
     ///
@@ -262,7 +268,12 @@ impl Car {
         let p = Self::decode_parameters(p)?;
         check_intervals(p, &CONST_BOUNDS, 0)?;
         check_intervals(p, &Self::coupled_bounds(p), COUPLED_START)?;
-        Ok(Self::from_parameter_array(p))
+        let design = Self::from_parameter_array(p);
+        let newtons = design.normal_load(design.mass());
+        if newtons < 0.0 {
+            return Err(ParameterError::NegativeNormalLoad { newtons });
+        }
+        Ok(design)
     }
 
     fn decode_parameters(p: &[f64]) -> Result<&[f64; PARAMETER_COUNT], ParameterError> {
@@ -359,8 +370,9 @@ impl Car {
             engine_torque: motors[motor_index].torque,
             engine_mass: motors[motor_index].mass,
             brake_radius: Length::new::<meter>(brakes[&brake_index]["radius"]),
+            // The Python evaluator interprets qbrk in g/cm³.
             brake_density: MassDensity::new::<kilogram_per_cubic_meter>(
-                brakes[&brake_index]["density"],
+                brakes[&brake_index]["density"] * 1000.0,
             ),
             brake_length: Length::new::<meter>(brakes[&brake_index]["length"]),
             brake_height: Length::new::<meter>(brakes[&brake_index]["height"]),
@@ -388,39 +400,46 @@ impl Car {
         }
     }
 
-    /// Returns the dimensionless cost to minimize.
+    /// Returns the weighted sum of [`Self::normalized_objectives`] to minimize.
     ///
-    /// Each raw metric is divided by the characteristic scale documented in
-    /// [`Self::objectives`] and given a negative sign when higher is better.
     /// Use finite nonnegative weights for relative importance. Equal weights
-    /// give equal importance to a one-scale change, and a weight of zero
-    /// excludes that metric for feasible designs.
+    /// give equal importance to a change equal to one calibration span.
     pub fn objective(&self, weights: [f64; 11]) -> f64 {
-        self.objectives()
+        self.normalized_objectives()
             .iter()
-            .zip(OBJECTIVE_DIVISORS)
             .zip(weights)
-            .map(|((&value, divisor), weight)| weight * (value / divisor))
+            .map(|(&value, weight)| weight * value)
             .sum()
+    }
+
+    /// Returns dimensionless terms in which smaller values are preferred.
+    ///
+    /// The CMU Python benchmark's best and worst calibration values map to
+    /// zero and one. Values beyond those reference ranges extrapolate, so
+    /// the score still distinguishes unusually good or poor designs.
+    pub fn normalized_objectives(&self) -> [f64; 11] {
+        let raw = self.objectives();
+        std::array::from_fn(|i| {
+            let (best, worst) = OBJECTIVE_CALIBRATION[i];
+            (raw[i] - best) / (worst - best)
+        })
     }
 
     /// Returns the eleven raw performance metrics in weight-vector order.
     ///
-    /// | Index | Metric | Units | Desired direction | Characteristic scale |
-    /// |---:|---|---|---|---:|
-    /// | 0 | Mass | kg | Minimize | 1,000 |
-    /// | 1 | Center-of-gravity height | m | Minimize | 0.6 |
-    /// | 2 | Aerodynamic drag | N | Minimize | 100 |
-    /// | 3 | Aerodynamic downforce | N | Maximize | 500 |
-    /// | 4 | Longitudinal acceleration | m/s² | Maximize | 0.1 |
-    /// | 5 | Crash force | N | Minimize | 15,000,000 |
-    /// | 6 | Impact attenuator volume | m³ | Minimize | 0.03 |
-    /// | 7 | Corner speed | m/s | Maximize | 10 |
-    /// | 8 | Braking distance | m | Minimize | 100 |
-    /// | 9 | Suspension acceleration | m/s² | Minimize | 10 |
-    /// | 10 | Pitch moment magnitude | N·m | Minimize | 3,000 |
-    ///
-    /// Scales are fixed across designs so scores remain comparable.
+    /// | Index | Metric | Units | Desired direction |
+    /// |---:|---|---|---|
+    /// | 0 | Mass | kg | Minimize |
+    /// | 1 | Center-of-gravity height | m | Minimize |
+    /// | 2 | Aerodynamic drag | N | Minimize |
+    /// | 3 | Aerodynamic downforce | N | Maximize |
+    /// | 4 | Available longitudinal acceleration at 26.8 m/s | m/s² | Maximize |
+    /// | 5 | Crash force | N | Minimize |
+    /// | 6 | Impact attenuator volume | m³ | Minimize |
+    /// | 7 | Corner speed | m/s | Maximize |
+    /// | 8 | Braking distance | m | Minimize |
+    /// | 9 | Suspension acceleration | m/s² | Minimize |
+    /// | 10 | Pitch moment magnitude | N·m | Minimize |
     pub fn objectives(&self) -> [f64; 11] {
         [
             self.mass(),
@@ -459,10 +478,13 @@ impl Car {
     /// Catalog-dependent residuals for the rear-wing width and the engine,
     /// rear-suspension and front-suspension heights (indices 29, 33, 37, 38).
     ///
-    /// Each limit uses the selected engine height or tire radius. Residuals
-    /// are in meters and use [`Self::check_bounds`]'s sign convention.
+    /// The first eight entries are the lower and upper limits in meters.
+    /// The ninth entry is the negative total tire normal load in newtons.
+    /// A positive residual indicates a violation.
     pub fn check_nonlinear_constraints(&self) -> Vec<f64> {
-        self.coupled_residuals(&[29, 33, 37, 38])
+        let mut residuals = self.coupled_residuals(&[29, 33, 37, 38]);
+        residuals.push(-self.normal_load(self.mass()));
+        residuals
     }
 
     /// Affine geometric residuals for the rear-wing, front-wing, side-wing and
@@ -497,7 +519,7 @@ impl Car {
             * (self.mass_side_wings() * self.side_wing_y_position.value
                 + self.rear_tire_mass.value * self.rear_tire_radius.value
                 + self.front_tire_mass.value * self.front_tire_radius.value
-                + self.mass_brake() * self.front_tire_radius.value
+                + self.mass_brake() * (self.front_tire_radius.value + self.rear_tire_radius.value)
                 + self.rear_suspension_mass.value * self.rear_suspension_y_position.value
                 + self.front_suspension_mass.value * self.front_suspension_y_position.value)
             / total_mass;
@@ -641,23 +663,20 @@ impl Car {
         rear_wing_downforce + front_wing_downforce + 2.0 * side_wing_downforce
     }
 
-    // rolling resistance
-    fn rolling_resistance(&self, tire_pressure_bar: f64) -> f64 {
-        let c = 0.005 + 1.0 / tire_pressure_bar * (0.01 + 0.0095 * ((V_CAR * 3.6 / 100.0).powi(2)));
-        return c * self.mass() * GRAVITY;
+    fn rolling_coefficient(&self) -> f64 {
+        let speed_in_hundreds_of_kph = V_CAR * 3.6 / 100.0;
+        0.005
+            + (0.01 + 0.0095 * speed_in_hundreds_of_kph.powi(2))
+                / self.rear_tire_pressure.get::<bar>()
     }
-    // # objective 5 - acceleration (maximize)
+
+    // Available forward acceleration at the benchmark's fixed speed.
     fn acceleration(&self) -> f64 {
-        let total_resistance =
-            self.total_drag_force() + self.rolling_resistance(self.rear_tire_pressure.get::<bar>());
-
-        let w_wheels = V_CAR / self.rear_tire_radius.value;
-        let efficiency = total_resistance * V_CAR / self.engine_power.value;
-        let torque = self.engine_torque.value;
-
-        let f_wheels = torque * efficiency * W_E / (self.rear_tire_radius.value * w_wheels);
-
-        (f_wheels - total_resistance) / self.mass()
+        let mass = self.mass();
+        let resistance = self.total_drag_force() + self.rolling_coefficient() * mass * GRAVITY;
+        let torque_power = self.engine_torque.value * W_E;
+        let wheel_force = self.engine_power.value.min(torque_power) / V_CAR;
+        ((wheel_force - resistance) / mass).max(0.0)
     }
 
     // # objective 6 - crash force (minimize)
@@ -681,88 +700,54 @@ impl Car {
     fn suspension_force(k: f64, c: f64) -> f64 {
         k * Y_SUSPENSION + c * DYDT_SUSPENSION
     }
+
+    fn suspension_forces(&self) -> (f64, f64) {
+        (
+            Self::suspension_force(
+                self.front_suspension_spring_constant,
+                self.front_suspension_damping_coefficient,
+            ),
+            Self::suspension_force(
+                self.rear_suspension_spring_constant,
+                self.rear_suspension_damping_coefficient,
+            ),
+        )
+    }
+
+    fn normal_load(&self, mass: f64) -> f64 {
+        let (front_force, rear_force) = self.suspension_forces();
+        mass * GRAVITY + self.total_downward_force() - 2.0 * (front_force + rear_force)
+    }
+
     // # objective 8 - corner velocity in skid pad (maximize)
     fn corner_velocity(&self) -> f64 {
-        let front_suspension_force = Car::suspension_force(
-            self.front_suspension_spring_constant,
-            self.front_suspension_damping_coefficient,
-        );
-        let rear_suspension_force = Car::suspension_force(
-            self.rear_suspension_spring_constant,
-            self.rear_suspension_damping_coefficient,
-        );
-        let downforce = self.total_downward_force();
         let mass = self.mass();
-
         let lateral_grip = 1.6;
-        let forces =
-            downforce + mass * GRAVITY - 2.0 * front_suspension_force - 2.0 * rear_suspension_force;
-
-        return if forces < 0.0 {
-            0.0
-        } else {
-            (forces * lateral_grip * R_TRACK / mass).sqrt()
-        };
+        (self.normal_load(mass).max(0.0) * lateral_grip * R_TRACK / mass).sqrt()
     }
-    // # objective 9 - (minimize)
+
+    // # objective 9 - braking distance (minimize)
     fn braking_distance(&self) -> f64 {
         let mass = self.mass();
-        let rolling_coefficient = 0.005
-            + 1.0 / self.rear_tire_pressure.get::<bar>()
-                * (0.01 + 0.0095 * ((V_CAR * 3.6 / 100.0).powi(2)));
-
         let pad_area = self.brake_height.value * self.brake_width.value;
         let c_brk = 0.37;
         let brake_torque = 2.0 * c_brk * P_BRAKE * pad_area * self.brake_radius.value;
-
-        let front_suspension_force = Car::suspension_force(
-            self.front_suspension_spring_constant,
-            self.front_suspension_damping_coefficient,
-        );
-        let rear_suspension_force = Car::suspension_force(
-            self.rear_suspension_spring_constant,
-            self.rear_suspension_damping_coefficient,
-        );
-        let mut normal_force = mass * GRAVITY + self.total_downward_force()
-            - 2.0 * rear_suspension_force
-            - 2.0 * front_suspension_force;
-        if normal_force <= 0.0 {
-            normal_force = 1e-10;
-        }
-        let a_brk = normal_force * rolling_coefficient / mass
+        let normal_load = self.normal_load(mass).max(0.0);
+        let deceleration = normal_load * self.rolling_coefficient() / mass
             + 4.0 * brake_torque / (self.rear_tire_radius.value * mass);
-        return V_CAR.powi(2) / (2.0 * a_brk);
+        V_CAR.powi(2) / (2.0 * deceleration)
     }
 
-    // # objective 10 - (minimize)
+    // # objective 10 - suspension acceleration (minimize)
     fn suspension_acceleration(&self) -> f64 {
-        let front_suspension_force = Car::suspension_force(
-            self.front_suspension_spring_constant,
-            self.front_suspension_damping_coefficient,
-        );
-        let rear_suspension_force = Car::suspension_force(
-            self.rear_suspension_spring_constant,
-            self.rear_suspension_damping_coefficient,
-        );
+        let (front_force, rear_force) = self.suspension_forces();
         let mass = self.mass();
-        let downforce = self.total_downward_force();
-        return -(2.0 * front_suspension_force
-            - 2.0 * rear_suspension_force
-            - mass * GRAVITY
-            - downforce)
-            / mass;
+        GRAVITY + (self.total_downward_force() + 2.0 * (rear_force - front_force)) / mass
     }
 
     // # objective 11 - (minimize)
     fn pitch_moment(&self) -> f64 {
-        let front_suspension_force = Car::suspension_force(
-            self.front_suspension_spring_constant,
-            self.front_suspension_damping_coefficient,
-        );
-        let rear_suspension_force = Car::suspension_force(
-            self.rear_suspension_spring_constant,
-            self.rear_suspension_damping_coefficient,
-        );
+        let (front_suspension_force, rear_suspension_force) = self.suspension_forces();
         let rear_wing_downforce = self.wing_down_force(
             self.rear_wing_width.value,
             self.rear_wing_height.value,
@@ -828,24 +813,17 @@ mod tests {
     use uom::si::pressure::pascal;
 
     #[test]
-    fn tire_pressure_uses_bar_in_the_parameter_vector_and_legacy_equation() {
-        let mut parameters = Car::new().get_parameter_vector();
-        parameters[11] = 1.0;
-        parameters[12] = 0.8;
-        let car = Car::new_from_parameters(&parameters);
+    fn tire_pressure_uses_bar_in_the_parameter_vector_and_rolling_resistance() {
+        let mut p = Car::default().get_parameter_vector();
+        p[11] = 1.0;
+        p[12] = 0.8;
+        let car = Car::try_from_parameters(&p).unwrap();
 
         assert_eq!(car.rear_tire_pressure.get::<pascal>(), 100_000.0);
         assert_eq!(car.get_parameter_vector()[11], 1.0);
         assert_eq!(car.get_parameter_vector()[12], 0.8);
-
-        let rolling_coefficient = 0.005 + (0.01 + 0.0095 * ((V_CAR * 3.6 / 100.0).powi(2))) / 1.0;
-        let resistance = car.total_drag_force() + rolling_coefficient * car.mass() * GRAVITY;
-        let wheel_speed = V_CAR / car.rear_tire_radius.value;
-        let efficiency = resistance * V_CAR / car.engine_power.value;
-        let wheel_force =
-            car.engine_torque.value * efficiency * W_E / (car.rear_tire_radius.value * wheel_speed);
-        let expected_acceleration = (wheel_force - resistance) / car.mass();
-        assert!((car.acceleration() - expected_acceleration).abs() < 1e-10);
+        let coefficient = 0.005 + 0.01 + 0.0095 * (V_CAR * 3.6 / 100.0).powi(2);
+        assert!((car.rolling_coefficient() - coefficient).abs() < 1e-12);
     }
 
     #[test]
