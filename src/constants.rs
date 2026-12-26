@@ -327,7 +327,7 @@ mod catalog_tests {
             materials[0].density.get::<kilogram_per_cubic_meter>(),
             900.0
         );
-        assert_eq!(materials[12].modulus.get::<pascal>(), 7_700_000_000.0);
+        assert_eq!(materials[12].modulus.get::<pascal>(), 205_000_000_000.0);
 
         let motors = get_motors();
         assert_eq!(motors.len(), 21);

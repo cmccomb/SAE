@@ -39,7 +39,7 @@ fn generated_cars_have_finite_parameters_and_objectives() {
 
 #[test]
 fn parameter_vector_round_trips_with_distinct_rear_wing_dimensions() {
-    let car = Car::new();
+    let car = Car::default();
     let original = car.get_parameter_vector();
     let reconstructed = Car::try_from_parameters(&original).unwrap();
     assert_vector_matches(&reconstructed.get_parameter_vector(), &original);
@@ -175,14 +175,14 @@ fn reports_affine_placement_and_length_violations() {
 #[test]
 fn reports_constraints_from_the_selected_catalog_entries() {
     let mut p = Car::default().get_parameter_vector();
-    p[29] = 8.50;
+    p[29] = 2.50;
     p[37] = 0.24;
     assert!(Car::try_from_parameters(&p).is_ok());
 
     p[24] = 6.0; // Rear tire radius grows from 0.2286 to 0.2667 m.
     let car = Car::new_from_parameters(&p);
     let residuals = car.check_nonlinear_constraints();
-    assert_eq!(residuals.len(), 8);
+    assert_eq!(residuals.len(), 9);
     assert_close(residuals[1], 0.0334, "rear-wing width limit");
     assert_close(residuals[4], 0.0267, "rear-suspension lower height limit");
     assert!(car.check_linear_constraints().iter().all(|&r| r <= 0.0));
@@ -197,6 +197,7 @@ fn individual_weights_reward_improvement_in_the_documented_direction() {
     let mut low = Car::default().get_parameter_vector();
     low[2] = 0.0; // Rear-wing angle.
     low[16] = 0.001; // Cabin thickness.
+    low[27] = 20.0; // Use the higher-powered motor so both designs can accelerate.
     let mut high = low.clone();
     high[2] = 0.7;
     high[16] = 0.009;
@@ -204,7 +205,12 @@ fn individual_weights_reward_improvement_in_the_documented_direction() {
     let high = Car::try_from_parameters(&high).unwrap();
     let low_metrics = low.objectives();
     let high_metrics = high.objectives();
-    for (i, divisor) in [(0, 1000.0), (3, -500.0), (4, -0.1), (7, -10.0)] {
+    for (i, divisor) in [
+        (0, 5593.26140 - 95.4413093),
+        (3, 0.00629879814 - 3211.15722),
+        (4, -4.35020445),
+        (7, 0.0190828686 - 15.0651984),
+    ] {
         assert!((high_metrics[i] - low_metrics[i]).abs() > 1e-6);
         let mut weights = [0.0; 11];
         weights[i] = 2.0;
@@ -233,4 +239,80 @@ fn argmin_uses_checked_parameters_and_normalized_cost() {
         error.downcast_ref::<ParameterError>(),
         Some(ParameterError::CatalogIndex { index: 24, .. })
     ));
+}
+
+fn research_fixture() -> [f64; PARAMETER_COUNT] {
+    [
+        0.16, 0.18, 0.30, 0.12, 0.27, 1.1, 0.22, 0.10, 0.25, 0.22, 0.17, 0.89, 0.98, 0.8, 2.0, 1.2,
+        0.003, 0.24, 0.32, 0.0, 0.0, 0.0, 0.0, 8.0, 6.0, 1.0, 33.0, 20.0, 0.0, 1.8, 0.80, 0.14,
+        0.14, 0.265, 0.615, 0.28, 0.30, 0.36, 0.36,
+    ]
+}
+
+#[test]
+fn matches_the_research_comparison_fixture() {
+    // The CMU evaluator's raw outputs, adjusted independently for the
+    // choices documented in docs/benchmark-comparison.md.
+    let expected = [
+        234.525214,
+        0.39698118318310116,
+        31.82235398532768,
+        72.05551261968209,
+        1.9781854124301936,
+        41_065_545.012840606,
+        0.021504,
+        9.637618910441825,
+        14.605575541212843,
+        10.117239939751988,
+        515.6360178635048,
+    ];
+    let car = Car::try_from_parameters(&research_fixture()).unwrap();
+    for (i, (&value, expected)) in car.objectives().iter().zip(expected).enumerate() {
+        assert_close(value, expected, &format!("research fixture metric {}", i));
+    }
+    assert_close(
+        car.check_nonlinear_constraints()[8],
+        -1512.7478619596823,
+        "tire-load residual",
+    );
+    assert_close(
+        car.normalized_objectives()[4],
+        (4.35020445 - expected[4]) / 4.35020445,
+        "normalized acceleration",
+    );
+}
+
+#[test]
+fn rejects_an_unloaded_design_that_passes_all_geometric_checks() {
+    let mut p = research_fixture();
+    p[28] = 4.0; // Stiffer suspension unloads the tires with the same geometry.
+    let car = Car::new_from_parameters(&p);
+    assert!(car.check_bounds().iter().all(|&r| r <= 0.0));
+    assert!(car.check_linear_constraints().iter().all(|&r| r <= 0.0));
+    let residuals = car.check_nonlinear_constraints();
+    assert!(residuals[..8].iter().all(|&r| r <= 0.0));
+    assert_close(residuals[8], 3477.2521380403177, "tire unloading");
+    match Car::try_from_parameters(&p) {
+        Err(ParameterError::NegativeNormalLoad { newtons }) => {
+            assert_close(newtons, -residuals[8], "tire-load error");
+        }
+        _ => panic!("expected a negative normal-load error"),
+    }
+}
+
+#[test]
+fn increasing_only_drag_reduces_acceleration_at_fixed_power_and_mass() {
+    let mut p = research_fixture();
+    p[2] = 0.0;
+    let low = Car::try_from_parameters(&p).unwrap().objectives();
+    p[2] = 0.70;
+    let high = Car::try_from_parameters(&p).unwrap().objectives();
+    assert_close(low[0], high[0], "mass at both rear-wing angles");
+    assert!(high[2] > low[2]);
+    assert!(high[4] > 0.0);
+    assert_close(
+        low[4] - high[4],
+        (high[2] - low[2]) / low[0],
+        "drag-induced acceleration loss",
+    );
 }
